@@ -247,7 +247,7 @@ run_kiosk_loop() {
       break
     fi
 
-    sup_log "kiosk: launching (crash_count=$crash_count${KIOSK_DISABLE_GPU:+, gpu-disabled})"
+    sup_log "kiosk: launching (crash_count=$crash_count$( [ "$KIOSK_DISABLE_GPU" = "1" ] && echo ", gpu-disabled" || echo ", gpu-on"))"
     if [ "$KIOSK_DISABLE_GPU" = "1" ]; then
       ELECTRON_ENABLE_LOGGING=1 setsid "$ELECTRON_BIN" "$PROJECT_DIR/kiosk-main.js" --disable-gpu \
         > >(tee -a "$KIOSK_ELECTRON_LOG") 2>&1 &
