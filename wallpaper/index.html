@@ -20,11 +20,16 @@
     font-style: normal;
   }
 
-  video#bg {
+  .video-layer {
     position: fixed;
     top: 0; left: 0;
     width: 100%; height: 100%;
     object-fit: cover;
+    opacity: 0;
+    transition: opacity 1.5s ease-in-out;
+  }
+  .video-layer.active {
+    opacity: 1;
   }
 
   .overlay {
@@ -45,10 +50,8 @@
 </head>
 <body>
 
-  <!-- Point this at your own local video file, e.g. "assets/loop.mp4" -->
-  <video id="bg" autoplay muted loop playsinline>
-    <source src="assets/loop.mp4" type="video/mp4">
-  </video>
+  <video id="bg-a" class="video-layer" muted loop playsinline preload="none"></video>
+  <video id="bg-b" class="video-layer" muted loop playsinline preload="none"></video>
 
   <div class="overlay">
     <div class="temp" id="temp">--°</div>

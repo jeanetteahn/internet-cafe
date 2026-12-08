@@ -50,9 +50,11 @@ assuming a global `electron` command is on your `PATH` — a plain `npm
 install` never puts one there, so don't try to `apt install electron` or
 similar; it isn't needed and isn't how this is meant to run.
 
-Your video goes at `assets/loop.mp4` (the `<video>` tag in `index.html`
-points there). It should appear immediately, behind your desktop icons,
-and just stay there.
+The wallpaper automatically selects one of four weather-matched looping
+videos from `assets/weather/` based on the current local weather
+(see **Weather videos** below). The screen is never black: on startup the
+last-known condition is restored from localStorage (falling back to
+`cloudy.mp4`) before any network call is made.
 
 **Emergency exit: `Ctrl+Alt+Q` always quits the app immediately**, no
 matter what's on screen or which window (if any) has focus. This matters
@@ -87,9 +89,57 @@ website's own page content.
 
 - Location comes from IP geolocation (`ip-api.com`), not the browser's
   `navigator.geolocation` — a background app has no user present to grant
-  a location permission prompt.
+  a location permission prompt. The result is cached in memory and only
+  refreshed every 6 hours; weather itself still refreshes every 15 minutes.
 - Weather comes from Open-Meteo (`api.open-meteo.com`), free and no API
   key needed. Refreshes every 15 minutes (`renderer.js`).
+
+## Weather videos
+
+Four looping 1920×1080 videos live in `wallpaper/assets/weather/`:
+
+| File | WMO code range | Notes |
+|---|---|---|
+| `sunny.mp4` | 0, 1, 2 | Clear / mostly clear / partly cloudy |
+| `cloudy.mp4` | 3, 45, 48 | Overcast, fog; also night fallback and unknown codes |
+| `rain.mp4` | 51–67, 80–82, 95–99 | Drizzle, freezing drizzle, rain, freezing rain, showers, thunderstorms |
+| `snow.mp4` | 71–77, 85, 86 | Snow, snow grains, snow showers |
+
+**Night rule:** WMO codes 0–2 (sunny bucket) revert to `cloudy.mp4` when
+`is_day === 0` in the Open-Meteo response. The function `applyNightRule()`
+in `renderer.js` is isolated so a dedicated night video can replace it later.
+
+**Anti-flapping:** after the first successful fetch, the video only switches
+when two consecutive 15-minute polls agree on a new condition that differs
+from the current one.
+
+**Startup:** the last condition is persisted in `localStorage` and restored
+immediately on load, before any network call. The fallback when nothing is
+cached is `cloudy`.
+
+**Testing overrides (env vars passed via `main.js` → `loadFile` query):**
+
+| Variable | Effect |
+|---|---|
+| `WALLPAPER_FORCE_WEATHER=sunny\|cloudy\|rain\|snow` | Skip the weather decision; always show that video |
+| `WALLPAPER_LOCATION="lat\|lon"` | Use these coordinates instead of ip-api |
+
+```bash
+WALLPAPER_FORCE_WEATHER=snow bash linux/relaunch.sh
+WALLPAPER_LOCATION="35.6762|139.6503" bash linux/relaunch.sh  # Tokyo
+```
+
+**Re-encoding future videos** — to match the encoding of the existing files:
+
+```bash
+ffmpeg -i input.mp4 -an -c:v libx264 -profile:v high -pix_fmt yuv420p \
+  -preset slow -crf 23 -maxrate 3M -bufsize 6M -g 48 -r 24 \
+  -movflags +faststart wallpaper/assets/weather/<condition>.mp4
+```
+
+Requirements: 1920×1080, H.264 High, 24 fps, no audio, loop-clean
+(first and last frames should match; verify with `ffmpeg -lavfi psnr`
+— target ≥ 38 dB). Average bitrate will typically land around 1 Mbps.
 
 ## Getting it to actually sit behind your icons
 
@@ -760,6 +810,8 @@ work on Cinnamon.
 | `KIOSK_DISABLE_GPU` | (unset) | Set to `1` to disable hardware acceleration |
 | `ENABLE_KIOSK` | `1` | Set to `0` to skip the kiosk cluster (wallpaper only) |
 | `KIOSK_DISPLAY` | (primary) | 0-based index of display for kiosk cluster |
+| `WALLPAPER_FORCE_WEATHER` | (unset) | Force a specific video: `sunny`, `cloudy`, `rain`, or `snow` |
+| `WALLPAPER_LOCATION` | (unset) | Override geolocation with `"lat\|lon"` (e.g. `"51.5074\|-0.1278"`) |
 
 ### Log locations on Linux
 

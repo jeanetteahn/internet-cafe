@@ -11,8 +11,9 @@ An always-on Electron application for internet cafe terminals running
 Linux Mint (Cinnamon). It sits on the desktop background and has three
 parts:
 
-1. **Video wallpaper** — a looping background video (`assets/loop.mp4`)
-   filling the whole screen.
+1. **Video wallpaper** — four weather-matched looping videos
+   (`assets/weather/sunny.mp4`, `cloudy.mp4`, `rain.mp4`, `snow.mp4`),
+   automatically selected based on current local weather.
 2. **Live weather overlay** — temperature, condition, location, and clock,
    auto-refreshed every 15 minutes using IP-based geolocation (no
    permission prompt needed, since nobody may be at the keyboard).
@@ -137,10 +138,14 @@ internet-cafe/
     kiosk-resize-preload.js        — exposes pointer-drag IPC to the resize grip
     process-pair.js                — cross-process PID coordination
     preload.js                     — shared preload (currently unused, reserved)
-    renderer.js                    — clock + weather overlay logic
+    renderer.js                    — weather-to-video logic + overlay data
     index.html                     — wallpaper window's HTML/CSS
     assets/
-      loop.mp4                     — background video
+      weather/
+        sunny.mp4                  — WMO codes 0–2 (clear/mostly clear/partly cloudy); also night fallback
+        cloudy.mp4                 — WMO codes 3, 45, 48; night fallback for sunny; unknown codes
+        rain.mp4                   — WMO codes 51–67, 80–82, 95–99
+        snow.mp4                   — WMO codes 71–77, 85–86
       fonts/Apercu.otf
     scripts/
       launch-both.js               — cross-platform dev launcher (npm start)
