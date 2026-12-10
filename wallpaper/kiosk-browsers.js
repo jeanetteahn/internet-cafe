@@ -1862,8 +1862,11 @@ function clearBusyCursor(key, reason) {
 }
 
 // Force Chromium to re-evaluate the cursor rule by sending a synthetic mouseMove
-// if the pointer is currently inside the view.  The event has isTrusted:false so
-// kiosk-preload.js (which guards on isTrusted) never treats it as real activity.
+// if the pointer is currently inside the view.  sendInputEvent goes through the
+// real Chromium input pipeline, so the resulting DOM event has isTrusted:true —
+// but kiosk-preload.js only sends panel-activity IPC for mousedown/keydown/
+// click/wheel.  mousemove is not in that list, so this never resets the idle
+// timer, wakes an auto-mode panel, or triggers enlarge/retarget.
 function refreshCursorInView(key) {
   const view = panelViews[key];
   if (!view || view.webContents.isDestroyed()) return;
