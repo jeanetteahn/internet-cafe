@@ -643,6 +643,8 @@ const _spoonRule = SYSTEM_SPOON_CURSOR
   : `*{cursor:url('${SPOON_CURSOR_URI}') ${_spoonHotX} ${_spoonHotY},` +
     `url('${SPOON_SMALL_CURSOR_URI}') ${_spoonSmallHotX} ${_spoonSmallHotY},default!important}`;
 console.log(`[kiosk-cursor] ${SYSTEM_SPOON_CURSOR ? 'using system spoon theme' : 'using CSS spoon cursor'}`);
+const KIOSK_BUSY_TEST = process.env.KIOSK_BUSY_TEST === '1';
+if (KIOSK_BUSY_TEST) kioskLog('KIOSK_BUSY_TEST enabled — busy cursor permanently applied to all panels');
 const PANEL_CURSOR_CSS      = _spoonRule;
 const HANDLE_CURSOR_CSS     = _spoonRule;
 const GRIP_CURSOR_CSS       = _spoonRule;
@@ -654,7 +656,7 @@ const ADDRESSBAR_CURSOR_CSS = _spoonRule;
 // (animated 24-frame spinner).  On dev machines (CSS cursor): CSS cannot
 // animate, so we keep the static spoon and just log the state changes.
 const PANEL_BUSY_CSS = SYSTEM_SPOON_CURSOR
-  ? '*{cursor:progress!important}'
+  ? ':root,:root *{cursor:progress!important}'
   : PANEL_CURSOR_CSS;
 
 // ---- Clock window ------------------------------------------------------------
@@ -1855,8 +1857,25 @@ function clearBusyCursor(key, reason) {
   const oldKey = panelCursorCssKeys.get(key);
   if (oldKey) view.webContents.removeInsertedCSS(oldKey).catch(() => {});
   view.webContents.insertCSS(PANEL_CURSOR_CSS, { cssOrigin: 'user' })
-    .then(k => { panelCursorCssKeys.set(key, k); })
+    .then(k => { panelCursorCssKeys.set(key, k); refreshCursorInView(key); })
     .catch(() => {});
+}
+
+// Force Chromium to re-evaluate the cursor rule by sending a synthetic mouseMove
+// if the pointer is currently inside the view.  The event has isTrusted:false so
+// kiosk-preload.js (which guards on isTrusted) never treats it as real activity.
+function refreshCursorInView(key) {
+  const view = panelViews[key];
+  if (!view || view.webContents.isDestroyed()) return;
+  const win = panelWindows.get(key);
+  if (!win || win.isDestroyed()) return;
+  const cursor = screen.getCursorScreenPoint();
+  const wb = win.getBounds();
+  const vb = view.getBounds();
+  const wx = cursor.x - wb.x - vb.x;
+  const wy = cursor.y - wb.y - vb.y;
+  if (wx < 0 || wy < 0 || wx >= vb.width || wy >= vb.height) return;
+  view.webContents.sendInputEvent({ type: 'mouseMove', x: wx, y: wy });
 }
 
 // ---- View event handler setup -----------------------------------------------
@@ -2223,7 +2242,7 @@ function setupViewEventHandlers(key, win, view) {
         const oldKey = panelCursorCssKeys.get(key);
         if (oldKey) view.webContents.removeInsertedCSS(oldKey).catch(() => {});
         view.webContents.insertCSS(PANEL_BUSY_CSS, { cssOrigin: 'user' })
-          .then(k => { panelCursorCssKeys.set(key, k); })
+          .then(k => { panelCursorCssKeys.set(key, k); refreshCursorInView(key); })
           .catch(() => {});
       }
       // Safety cap: revert to the normal spoon after 20 s so it never spins forever.
@@ -2244,7 +2263,7 @@ function setupViewEventHandlers(key, win, view) {
   // fresh documents, so the rule matches whatever state the panel is in right now.
   view.webContents.on('dom-ready', () => {
     if (panelViews[key] !== view) return;
-    const rule = panelBusyActive.get(key) ? PANEL_BUSY_CSS : PANEL_CURSOR_CSS;
+    const rule = (KIOSK_BUSY_TEST || panelBusyActive.get(key)) ? PANEL_BUSY_CSS : PANEL_CURSOR_CSS;
     view.webContents.insertCSS(rule, { cssOrigin: 'user' })
       .then(k => { panelCursorCssKeys.set(key, k); })
       .catch(() => {});
@@ -4675,8 +4694,8 @@ function attachActivityHandling() {
     if (!isPassesPolicy(url)) { console.log(`[kiosk] addressbar blocked: ${url}`); return; }
     const targetView = panelViews[addressBarKey];
     if (!targetView || targetView.webContents.isDestroyed()) return;
-    targetView.webContents.loadURL(url).catch(() => {});
     notePanelActivity(addressBarKey, 'click');
+    targetView.webContents.loadURL(url).catch(() => {});
     const targetWin = panelWindows.get(addressBarKey);
     if (targetWin && !targetWin.isDestroyed()) { targetWin.focus(); targetView.webContents.focus(); }
   });
