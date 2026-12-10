@@ -651,13 +651,15 @@ const GRIP_CURSOR_CSS       = _spoonRule;
 const FORKKNIFE_CURSOR_CSS  = _spoonRule;
 const ADDRESSBAR_CURSOR_CSS = _spoonRule;
 
-// Busy cursor for active panels that are slow to load (> 1500 ms).
+// Busy cursor for active panels that are slow to load (> BUSY_CURSOR_DELAY_MS).
 // On Linux with the system spoon theme: `progress` maps to spoon-busy.cursor
 // (animated 24-frame spinner).  On dev machines (CSS cursor): CSS cannot
 // animate, so we keep the static spoon and just log the state changes.
 const PANEL_BUSY_CSS = SYSTEM_SPOON_CURSOR
   ? ':root,:root *{cursor:progress!important}'
   : PANEL_CURSOR_CSS;
+// How long a panel must keep loading before the busy spoon is shown.
+const BUSY_CURSOR_DELAY_MS = 3000;
 
 // ---- Clock window ------------------------------------------------------------
 // SVG viewBox is 87.2×87.2; the window is square.
@@ -798,8 +800,8 @@ const panelHinges = new Map();
 const HINGE_BORDER_COLOR = '#e74e25'; // must match #border in kiosk-handle.html
 
 // ---- Busy-cursor state -------------------------------------------------------
-// Active only for panels in 'active' mode that are slow to load (> 1500 ms).
-const panelBusyOnsetTimers = new Map(); // key -> timer id — fires after 1500 ms still-loading
+// Active only for panels in 'active' mode that are slow to load (> BUSY_CURSOR_DELAY_MS).
+const panelBusyOnsetTimers = new Map(); // key -> timer id — fires after BUSY_CURSOR_DELAY_MS still-loading
 const panelBusyCapTimers   = new Map(); // key -> timer id — 20 s safety cap
 const panelBusyActive      = new Map(); // key -> bool     — busy cursor currently shown
 const panelCursorCssKeys   = new Map(); // key -> string   — insertCSS key for current rule
@@ -2226,7 +2228,7 @@ function setupViewEventHandlers(key, win, view) {
     return { action: 'deny' };
   });
 
-  // Switch to the busy spinner after 1500 ms of continued loading.  Only for
+  // Switch to the busy spinner after BUSY_CURSOR_DELAY_MS of continued loading.  Only for
   // active-mode panels; auto-mode panels reload constantly and must never spin.
   view.webContents.on('did-start-loading', () => {
     if (panelViews[key] !== view) return;
@@ -2240,7 +2242,7 @@ function setupViewEventHandlers(key, win, view) {
       if (!ps || ps.mode !== 'active') return;
       if (!view.webContents.isLoading()) return; // already finished before timer fired
       panelBusyActive.set(key, true);
-      kioskLog(`panel ${key} busy cursor on (loading > 1500 ms)`);
+      kioskLog(`panel ${key} busy cursor on (loading > ${BUSY_CURSOR_DELAY_MS} ms)`);
       if (SYSTEM_SPOON_CURSOR) {
         const oldKey = panelCursorCssKeys.get(key);
         if (oldKey) view.webContents.removeInsertedCSS(oldKey).catch(() => {});
@@ -2254,7 +2256,7 @@ function setupViewEventHandlers(key, win, view) {
         panelBusyCapTimers.set(key, null);
         clearBusyCursor(key, '20 s safety cap');
       }, 20000));
-    }, 1500));
+    }, BUSY_CURSOR_DELAY_MS));
   });
 
   view.webContents.on('did-stop-loading', () => {
