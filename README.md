@@ -237,8 +237,8 @@ internet-cafe/
     index.html                          : wallpaper window HTML/CSS
     assets/
       weather/
-        sunny.mp4                       : WMO codes 0-2 (clear/mostly clear/partly cloudy); also night fallback
-        cloudy.mp4                      : WMO codes 3, 45, 48; night fallback for sunny; unknown codes
+        sunny.mp4                       : WMO codes 0-1 (clear/mostly clear), day or night
+        cloudy.mp4                      : WMO codes 2, 3, 45, 48 (partly cloudy/overcast/fog); unknown codes
         rain.mp4                        : WMO codes 51-67, 80-82, 95-99
         snow.mp4                        : WMO codes 71-77, 85-86
       fonts/

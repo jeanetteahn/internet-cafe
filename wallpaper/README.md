@@ -100,14 +100,12 @@ Four looping 1920×1080 videos live in `wallpaper/assets/weather/`:
 
 | File | WMO code range | Notes |
 |---|---|---|
-| `sunny.mp4` | 0, 1, 2 | Clear / mostly clear / partly cloudy |
-| `cloudy.mp4` | 3, 45, 48 | Overcast, fog; also night fallback and unknown codes |
+| `sunny.mp4` | 0, 1 | Clear / mostly clear (day or night) |
+| `cloudy.mp4` | 2, 3, 45, 48 | Partly cloudy, overcast, fog; also unknown codes |
 | `rain.mp4` | 51–67, 80–82, 95–99 | Drizzle, freezing drizzle, rain, freezing rain, showers, thunderstorms |
 | `snow.mp4` | 71–77, 85, 86 | Snow, snow grains, snow showers |
 
-**Night rule:** WMO codes 0–2 (sunny bucket) revert to `cloudy.mp4` when
-`is_day === 0` in the Open-Meteo response. The function `applyNightRule()`
-in `renderer.js` is isolated so a dedicated night video can replace it later.
+**Time of day:** the video does not depend on time of day — a clear night shows `sunny.mp4` just like a clear day; `is_day` is still fetched from Open-Meteo and included in the `[weather-bg] fetch ok` log line for debugging.
 
 **Anti-flapping:** after the first successful fetch, the video only switches
 when two consecutive 15-minute polls agree on a new condition that differs

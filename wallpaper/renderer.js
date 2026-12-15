@@ -21,28 +21,19 @@ const WEATHER_CODES = {
  * Unknown codes fall back to 'cloudy'.
  */
 function bucketWeatherCode(code) {
-  if (code === 0 || code === 1 || code === 2) return 'sunny';
-  if (code === 3 || code === 45 || code === 48) return 'cloudy';
+  if (code === 0 || code === 1) return 'sunny';
+  if (code === 2 || code === 3 || code === 45 || code === 48) return 'cloudy';
   if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82) || (code >= 95 && code <= 99)) return 'rain';
   if ((code >= 71 && code <= 77) || code === 85 || code === 86) return 'snow';
   return 'cloudy';
 }
 
 /**
- * If the sky bucket is 'sunny' but it's night, degrade to 'cloudy'.
- * Isolated so a dedicated night video can replace this rule later.
- */
-function applyNightRule(bucket, isDay) {
-  if (bucket === 'sunny' && isDay === 0) return 'cloudy';
-  return bucket;
-}
-
-/**
  * Derive the displayed condition from a raw weather response.
  * Returns one of: 'sunny' | 'cloudy' | 'rain' | 'snow'.
  */
-function weatherToCondition(weatherCode, isDay) {
-  return applyNightRule(bucketWeatherCode(weatherCode), isDay);
+function weatherToCondition(weatherCode) {
+  return bucketWeatherCode(weatherCode);
 }
 
 // ---- Video paths ------------------------------------------------------------
@@ -235,7 +226,7 @@ async function refreshWeather() {
     const loc     = await getLocation();
     const weather = await getWeather(loc.lat, loc.lon);
     const bucket  = bucketWeatherCode(weather.weatherCode);
-    const condition = FORCE_WEATHER || weatherToCondition(weather.weatherCode, weather.isDay);
+    const condition = FORCE_WEATHER || weatherToCondition(weather.weatherCode);
 
     console.log(
       `[weather-bg] fetch ok code=${weather.weatherCode} is_day=${weather.isDay}` +
