@@ -272,7 +272,15 @@ internet-cafe/
 
 ## How it runs on the target machine (Mint Cinnamon)
 
-**One-time setup:**
+**One-time setup:** paste this line in a Terminal on the Mint machine:
+```
+bash <(wget -qO- https://raw.githubusercontent.com/jeanetteahn/internet-cafe/master/install.sh)
+```
+The script checks the machine, installs all dependencies, downloads the app,
+and sets up autostart and the desktop launcher in one go. Close the Terminal
+and restart the computer when it finishes.
+
+**Manual fallback** (if the script cannot run):
 ```
 cd ~/internet-cafe/wallpaper
 npm install
