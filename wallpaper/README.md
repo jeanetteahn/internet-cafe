@@ -50,9 +50,11 @@ assuming a global `electron` command is on your `PATH` — a plain `npm
 install` never puts one there, so don't try to `apt install electron` or
 similar; it isn't needed and isn't how this is meant to run.
 
-Your video goes at `assets/loop.mp4` (the `<video>` tag in `index.html`
-points there). It should appear immediately, behind your desktop icons,
-and just stay there.
+The wallpaper automatically selects one of four weather-matched looping
+videos from `assets/weather/` based on the current local weather
+(see **Weather videos** below). The screen is never black: on startup the
+last-known condition is restored from localStorage (falling back to
+`cloudy.mp4`) before any network call is made.
 
 **Emergency exit: `Ctrl+Alt+Q` always quits the app immediately**, no
 matter what's on screen or which window (if any) has focus. This matters
@@ -87,9 +89,55 @@ website's own page content.
 
 - Location comes from IP geolocation (`ip-api.com`), not the browser's
   `navigator.geolocation` — a background app has no user present to grant
-  a location permission prompt.
+  a location permission prompt. The result is cached in memory and only
+  refreshed every 6 hours; weather itself still refreshes every 15 minutes.
 - Weather comes from Open-Meteo (`api.open-meteo.com`), free and no API
   key needed. Refreshes every 15 minutes (`renderer.js`).
+
+## Weather videos
+
+Four looping 1920×1080 videos live in `wallpaper/assets/weather/`:
+
+| File | WMO code range | Notes |
+|---|---|---|
+| `sunny.mp4` | 0, 1 | Clear / mostly clear (day or night) |
+| `cloudy.mp4` | 2, 3, 45, 48 | Partly cloudy, overcast, fog; also unknown codes |
+| `rain.mp4` | 51–67, 80–82, 95–99 | Drizzle, freezing drizzle, rain, freezing rain, showers, thunderstorms |
+| `snow.mp4` | 71–77, 85, 86 | Snow, snow grains, snow showers |
+
+**Time of day:** the video does not depend on time of day — a clear night shows `sunny.mp4` just like a clear day; `is_day` is still fetched from Open-Meteo and included in the `[weather-bg] fetch ok` log line for debugging.
+
+**Anti-flapping:** after the first successful fetch, the video only switches
+when two consecutive 15-minute polls agree on a new condition that differs
+from the current one.
+
+**Startup:** the last condition is persisted in `localStorage` and restored
+immediately on load, before any network call. The fallback when nothing is
+cached is `cloudy`.
+
+**Testing overrides (env vars passed via `main.js` → `loadFile` query):**
+
+| Variable | Effect |
+|---|---|
+| `WALLPAPER_FORCE_WEATHER=sunny\|cloudy\|rain\|snow` | Skip the weather decision; always show that video |
+| `WALLPAPER_LOCATION="lat\|lon"` | Use these coordinates instead of ip-api |
+
+```bash
+WALLPAPER_FORCE_WEATHER=snow bash linux/relaunch.sh
+WALLPAPER_LOCATION="35.6762|139.6503" bash linux/relaunch.sh  # Tokyo
+```
+
+**Re-encoding future videos** — to match the encoding of the existing files:
+
+```bash
+ffmpeg -i input.mp4 -an -c:v libx264 -profile:v high -pix_fmt yuv420p \
+  -preset slow -crf 23 -maxrate 3M -bufsize 6M -g 48 -r 24 \
+  -movflags +faststart wallpaper/assets/weather/<condition>.mp4
+```
+
+Requirements: 1920×1080, H.264 High, 24 fps, no audio, loop-clean
+(first and last frames should match; verify with `ffmpeg -lavfi psnr`
+— target ≥ 38 dB). Average bitrate will typically land around 1 Mbps.
 
 ## Getting it to actually sit behind your icons
 
@@ -233,15 +281,17 @@ customer takes over.
    the live search loads.
 2. Once loaded (`onSearchPageReady`), the panel auto-scrolls via
    `window.scrollBy` (no wheel events fired — cannot trigger the customer-
-   activity detector).  `SEARCH_INTERVAL_MS` (45 s) is a safety-net ceiling
-   for pages that never reach the bottom due to dynamic loading.
+   activity detector).  The scroll speed is picked randomly between
+   `SCROLL_SPEED_MIN_PX_S` (200 px/s) and `SCROLL_SPEED_MAX_PX_S` (450 px/s)
+   for each page.  The safety-net ceiling is randomized between
+   `SEARCH_INTERVAL_MIN_MS` (35 s) and `SEARCH_INTERVAL_MAX_MS` (60 s) so
+   panels drift apart and avoid hitting DDG in sync.
 3. When scrolling reaches the bottom (or the dwell cap fires), `onSearchBottom`
    runs.  It collects links via `a.result__a`, `.result__title a`, and
    `a.result-link` (de-duplicated), skips any inside `.result--ad` or
    `.badge--ad`, unwraps DDG `/l/` redirects, and applies `AUTO_LINK_POLICY`.
-   With the default `'allowlist-preferred'` policy, links from `ALLOWED_DOMAINS`
-   are picked first; if none are present, any link that passes `isPassesPolicy`
-   is eligible.  After also dropping any URL already in `ps.recentResultUrls`
+   With the default `'allowlist'` policy, only links from `ALLOWED_DOMAINS`
+   are eligible.  After also dropping any URL already in `ps.recentResultUrls`
    (max 20), one link is picked at random.  If DDG returns a bot-challenge page
    (detected by absence of `.result` elements plus a form or challenge text),
    `scheduleRetry` is called with reason `'ddg-challenge'` instead of hammering
@@ -250,9 +300,10 @@ customer takes over.
    into view (`RESULT_HIGHLIGHT_MS` ≈ 600 ms), then the panel loads the target
    URL directly via `webContents.loadURL` (bypassing will-navigate).
 5. Once the result page loads (`onResultPageReady`), the panel scrolls it the
-   same way.  `RESULT_DWELL_MS` (25 s) is the safety-net ceiling.  When
-   scrolling reaches the bottom, the panel calls `doSearch` with the next
-   keyword and the cycle repeats.
+   same way.  The dwell ceiling is randomized between `RESULT_DWELL_MIN_MS`
+   (15 s) and `RESULT_DWELL_MAX_MS` (35 s).  When scrolling reaches the
+   bottom, the panel calls `doSearch` with the next keyword and the cycle
+   repeats.
 6. If no eligible links are found (all filtered by policy, ads, or
    `recentResultUrls`), or if `FOLLOW_RESULT_PROBABILITY` causes a skip, the
    panel goes straight to `doSearch`.
@@ -304,6 +355,27 @@ enabled whenever the panel's navigation history has an entry to go back to.
 Clicking Back counts as customer activity (resets the idle timer) and uses
 `webContents.navigationHistory.goBack()` (Electron 31 API).
 
+**Blocked navigation**: when a navigation in active mode targets a blocked host
+(in `BLOCKED_DOMAINS`) or a non-http scheme, it is silently cancelled: the
+panel stays on its current page, no blocked-site page is shown, and the attempt
+is only logged to the console.  The same applies to `window.open` and
+`target="_blank"` links that do not pass `BROWSING_POLICY`, and to URLs typed
+into the address bar that do not pass policy.
+
+**Error pages**: in active mode (a customer is using the panel), three events
+cause the panel to replace its content with a simple friendly page (white
+background, one line of text, a hint to use the Back button):
+
+- `did-fail-load` on the main frame: "This page couldn't be loaded."
+- `render-process-gone` on the panel BrowserView: "This page stopped working."
+- `will-download` (a link triggers a file download): "Downloads aren't
+  available on this computer."
+
+In auto mode these events are handled silently (the loop retries or skips the
+URL), so the error page is never shown to customers browsing in auto mode.
+Downloads blocked in auto mode are silently logged and the URL is blacklisted
+for the rest of the session.
+
 **Activity detection:** `kiosk-preload.js` checks `event.isTrusted` before
 sending `panel-activity` IPC, so programmatic scroll via `executeJavaScript`
 can never look like customer activity.  Real customer clicks/typing still
@@ -313,24 +385,31 @@ stop the loop instantly.
 
 | Constant | Default | Effect |
 |---|---|---|
-| `SEARCH_INTERVAL_MS` | 45 s | Safety-net max time per results page; bottom detection usually fires first |
-| `MIN_SEARCH_INTERVAL_MS` | 5 s | Minimum time between consecutive searches on one panel — prevents hammering DDG when pages are very short |
+| `SEARCH_INTERVAL_MIN_MS` | 35 s | Minimum random safety-net cap per search results page |
+| `SEARCH_INTERVAL_MAX_MS` | 60 s | Maximum random safety-net cap per search results page; bottom detection usually fires first |
+| `MIN_SEARCH_INTERVAL_MS` | 5 s | Per-panel floor between consecutive searches; prevents hammering DDG when a page is very short |
 | `BOTTOM_HOLD_MS` | 300 ms | Brief pause after reaching page bottom before the next search |
 | `FOLLOW_RESULT_PROBABILITY` | 1.0 | Chance of clicking a result after each search scroll; set < 1 to mix in plain search-only cycles |
-| `RESULT_DWELL_MS` | 25 s | Safety-net max time on a result page; bottom detection usually fires first |
+| `RESULT_DWELL_MIN_MS` | 15 s | Minimum random dwell cap per result page |
+| `RESULT_DWELL_MAX_MS` | 35 s | Maximum random dwell cap per result page; bottom detection usually fires first |
 | `RESULT_LOAD_TIMEOUT_MS` | 12 s | Watchdog for result page loads; on expiry skips to the next search without backoff |
 | `RESULT_HIGHLIGHT_MS` | 600 ms | How long the chosen result anchor is highlighted before navigation begins |
-| `AUTO_LINK_POLICY` | `'allowlist-preferred'` | `'allowlist-preferred'` = prefer `ALLOWED_DOMAINS`, fall back to `isPassesPolicy`; `'allowlist'` = only `ALLOWED_DOMAINS`; `'browsing'` = `isPassesPolicy` only |
-| `SCROLL_STEP_PX` / `SCROLL_STEP_MS` | 80 px / 250 ms | Scroll speed — lower `SCROLL_STEP_PX` or raise `SCROLL_STEP_MS` for slower scroll |
+| `AUTO_LINK_POLICY` | `'allowlist'` | `'allowlist'` = only `ALLOWED_DOMAINS` (default, strictest); `'allowlist-preferred'` = prefer `ALLOWED_DOMAINS`, fall back to `isPassesPolicy`; `'browsing'` = `isPassesPolicy` only |
+| `SCROLL_SPEED_MIN_PX_S` / `SCROLL_SPEED_MAX_PX_S` | 200 / 450 px/s | Random scroll speed picked fresh for each page |
+| `SCROLL_STEP_MS` | 250 ms | Main-process bottom-check interval; `SCROLL_STEP_PX` (80 px) is the per-tick accumulator cap used when in-page measurement is unavailable |
 | `INACTIVITY_TIMEOUT_MS` | 120 s | Idle time before auto mode resumes after a customer |
 | `INITIAL_LOAD_STAGGER_MS` | 300 ms | Delay between each panel's first search at launch |
 | `ACTIVE_SCALE` | 1.25 | How much larger an active panel grows (fraction of its home size) |
 | `ACTIVE_ANIM_MS` | 220 ms | Duration of the enlarge/shrink tween |
 | `BROWSING_POLICY` | `'open'` | Controls active (customer) mode: `'open'` allows all http/https except `BLOCKED_DOMAINS`; `'allowlist'` restricts to `ALLOWED_DOMAINS` |
-| `BLOCKED_DOMAINS` | (8 sites) | Hosts blocked in active `'open'` mode |
-| `ALLOWED_DOMAINS` | (15 sites) | Hosts allowed in active `'allowlist'` mode; also the preferred tier when `AUTO_LINK_POLICY = 'allowlist-preferred'` |
+| `BLOCKED_DOMAINS` | (10 sites) | Hosts blocked in active `'open'` mode |
+| `ALLOWED_DOMAINS` | (34 sites) | Hosts allowed in active `'allowlist'` mode and the only tier for `AUTO_LINK_POLICY = 'allowlist'` |
+| `AD_BLOCKING_ENABLED` | `false` | Set to `true` to enable the ad/tracker request blocker on all panels |
+| `COOKIE_AUTO_ACCEPT_ENABLED` | `true` | Auto-dismiss cookie consent banners via `kiosk-cookie-consent.js` in every panel |
+| `AUTO_ERROR_BLOCK_ENABLED` | `true` | Skip domains that repeatedly serve error/gate pages in auto mode; set to `false` to disable |
+| `BUSY_CURSOR_DELAY_MS` | 3000 ms | How long a panel must keep loading in active mode before the busy spoon cursor appears |
 | `FIRST_CLICK_GRACE_MS` | 1500 ms | Grace window for rescuing first-click IPC race in auto mode |
-| `SEARCH_TERMS` | (10 topics) | Kid-friendly topics cycled during auto mode |
+| `SEARCH_TERM_GROUPS` | 9 groups (138 terms) | Topic groups cycled during auto mode; each group carries approved domains for site: query filtering |
 
 **Known bug (fixed): kiosk windows silently garbage-collected — process
 alive, nothing on screen.** After the process split above, `kiosk-main.js`
@@ -470,6 +549,109 @@ Other things worth knowing:
     automatically if `package.json` is newer than `node_modules`, so the
     `@tgwf/co2` dependency is picked up without a manual step. If you install
     manually, run `npm install` in the `wallpaper/` directory.
+- **Ad blocking**: the ad/tracker request blocker is off by default
+  (`AD_BLOCKING_ENABLED = false`).  The blocker code is still present and can
+  be turned back on with that one flag.  It was disabled because blocking
+  dozens of ad processes per page reduced load but also caused some sites to
+  gate their content behind a check.  With blocking off, idle panels generate
+  ad and tracker traffic along with their normal browsing, so it is worth
+  keeping in mind on a metered connection.
+- **Busy cursor**: when a panel in active mode is still loading after
+  `BUSY_CURSOR_DELAY_MS` (3 s), the cursor switches to `cursor: progress`.
+  On Linux with the system spoon theme installed (see **Spoon cursor** below),
+  `progress` maps to `spoon-busy.cursor`, an animated 24-frame spinner.
+  Without the theme (dev Mac, or Linux before running
+  `linux/install-spoon-cursor.sh`), the cursor stays a static spoon and the
+  state change is only logged.  Set `KIOSK_BUSY_TEST=1` in the environment
+  to force the busy cursor permanently on all panels for visual testing.
+- **Cookie consent auto-acceptance** — `kiosk-cookie-consent.js` runs in
+  **every frame** (not just the top frame), so consent popups that live inside
+  cross-origin iframes (Sourcepoint, TrustArc, Google Funding Choices, YouTube)
+  are handled automatically.  Frames that look like ads or videos are ignored;
+  only frames whose URL, title, or DOM signal a consent dialog are acted on.
+  The script knows 25 consent platforms by name (OneTrust, Cookiebot, Didomi,
+  Quantcast, Sourcepoint, Usercentrics, TrustArc, Google, Osano, CookieYes,
+  Complianz, Iubenda, HubSpot, Axeptio, Civic, Klaro, Termly, Shopify, Amazon,
+  BBC, Meta, Borlabs, Moove, Ezoic, and a cookie-notice variant) and clicks
+  their documented "Accept all" button.  When the banner is visible but its
+  button isn't reachable in the DOM, it falls back to calling the platform's JS
+  API (e.g. `OneTrust.AllowAll()`, `Didomi.setUserAgreeToAll()`).  The generic
+  fallback clicks "accept"-style buttons only when they sit inside a container
+  that looks like a cookie banner, so ordinary page buttons are never triggered,
+  and it never clicks `<a>` links that would navigate away.  Clicks are
+  untrusted (`event.isTrusted === false`), so they never flip a panel from auto
+  to active mode.  Each page is watched for 30 s, with debounced DOM-mutation
+  rescans, capped at 40 scans and 4 clicks per document.  Every accepted banner
+  prints `[kiosk-consent] <panel> accepted on <host> via <how>` to the console;
+  `/tmp/internet-cafe-wallpaper/kiosk-electron.log` gets a 5-minute tally line.
+  Toggle with `COOKIE_AUTO_ACCEPT_ENABLED` in `kiosk-browsers.js`.  To add a
+  missed site, append an entry to the `CMPS` array in `kiosk-cookie-consent.js`.
+
+## Local topics
+
+Each panel's shuffle bag automatically includes search terms about the
+kiosk's physical location — its weather, local attractions, parks, food,
+history, and nature.  The same build works at any venue; no per-site
+configuration is needed.
+
+**Where the location comes from:** The kiosk process resolves the location
+via IP geolocation (`ip-api.com`, plain `http://` — the free tier has no
+HTTPS; see the identical comment in `renderer.js` and `fetchClockTimezone`
+in `kiosk-browsers.js`).  Fields requested: `status`, `city`, `regionName`,
+`country`, `countryCode`, `lat`, `lon`.
+
+**Cache file:** `<userData>/kiosk-location.json`.  On Linux the path is
+`~/.config/Electron/kiosk-location.json` (or `~/.config/<AppName>/` after
+packaging).  On startup the cache is loaded synchronously, so the full
+topic deck is ready before the first search.  A live refresh runs in the
+background immediately afterward regardless.  If neither the cache nor the
+live lookup succeeds, panels run with static topics only — identical to
+before this feature was added.
+
+**Refresh interval:** `LOCATION_REFRESH_MS` (6 hours).  If the city changes
+(kiosk physically moved), `rebuildTopics()` is called automatically and the
+deck reshuffles with the new city's terms.
+
+**Local term templates** (`LOCAL_TERM_TEMPLATES`, 22 terms):
+
+```
+{city} weather · things to do in {city} · {city} parks · {city} museums
+{city} landmarks · {city} zoo · {city} public library · {city} nature trails
+{city} {region} travel guide · family restaurants in {city}
+places to eat in {city} · foods {city} is known for · {city} history
+how {city} got its name · {city} architecture · {region} state symbols
+birds of {region} · {region} wildlife · {region} state parks
+{city} rivers and lakes · {city} climate · {city} science center
+```
+
+**Weighting:** `LOCAL_TERM_RATIO = 1/8`.  Local terms are drawn from a
+separate shuffle bag with probability 1-in-8 per `drawNextTerm` call, so
+they appear regularly without crowding out the 130+ static terms.  Only one
+panel shows a local term at a time.
+
+**Weather direct page (US only):** When the drawn term is `{city} weather`
+and `countryCode === 'US'`, the panel skips DuckDuckGo and loads
+`https://forecast.weather.gov/MapClick.php?lat=<lat>&lon=<lon>` directly
+(lat/lon rounded to 4 decimal places).  Outside the US the term falls back
+to a normal DDG search.  The page goes through the same load watchdog,
+dwell, and error handling as any other result page.
+
+**Scoped allowlist:** Auto-link following for local terms additionally
+allows `en.wikipedia.org` and `en.wikivoyage.org` (`LOCAL_EXTRA_DOMAINS`)
+and any hostname in the `.gov` TLD (covers city and state government sites
+such as `detroitmi.gov` and `michigan.gov`).  These extras do **not** apply
+to static terms — `ALLOWED_DOMAINS` is unchanged.
+
+**Testing override:** Set `KIOSK_FAKE_LOCATION="City|Region|CC|lat|lon"`
+in the environment to bypass ip-api and the cache entirely:
+
+```bash
+# Fake a US city (triggers weather.gov direct page):
+KIOSK_FAKE_LOCATION="Chicago|Illinois|US|41.8781|-87.6298" bash linux/relaunch.sh
+
+# Fake a non-US city (weather term falls back to DDG search):
+KIOSK_FAKE_LOCATION="Toronto|Ontario|CA|43.6532|-79.3832" bash linux/relaunch.sh
+```
 
 ## Recommended workflow
 
@@ -672,6 +854,10 @@ work on Cinnamon.
 | `KIOSK_DISABLE_GPU` | (unset) | Set to `1` to disable hardware acceleration |
 | `ENABLE_KIOSK` | `1` | Set to `0` to skip the kiosk cluster (wallpaper only) |
 | `KIOSK_DISPLAY` | (primary) | 0-based index of display for kiosk cluster |
+| `KIOSK_CSS_CURSOR` | (unset) | Set to `1` to force the CSS spoon cursor even when the system spoon theme is active |
+| `KIOSK_BUSY_TEST` | (unset) | Set to `1` to permanently apply the busy cursor to all panels (visual testing) |
+| `WALLPAPER_FORCE_WEATHER` | (unset) | Force a specific video: `sunny`, `cloudy`, `rain`, or `snow` |
+| `WALLPAPER_LOCATION` | (unset) | Override geolocation with `"lat\|lon"` (e.g. `"51.5074\|-0.1278"`) |
 
 ### Log locations on Linux
 
@@ -700,6 +886,35 @@ The `default` fallback means the system cursor shows outside the app. The rule i
 
 Panel handle strips use pointer-event dragging (the same `setPointerCapture` + IPC pattern as the clock, fork/knife, and address bar) instead of `-webkit-app-region: drag`. This keeps the cursor inside Electron during panel moves; `-webkit-app-region: drag` hands the drag to the X11 window manager, which then shows the system cursor.
 
-### Unused scripts (kept for reference)
+### System cursor theme (Linux, recommended)
 
-`linux/install-spoon-cursor.sh` and `linux/cursor-theme-switch.sh` are **not used**. The system cursor theme is never changed at runtime. Do not run these scripts; they are kept in the repository for reference only.
+On Linux, if the spoon X11 cursor theme is installed and selected for the
+kiosk user, `spoon-theme.js` detects it at startup and switches the CSS rule
+from `url(…) …, default` to simply `cursor: default !important`.  The X11
+theme then draws every cursor as the spoon at whatever size Cinnamon's pointer
+settings specify: one consistent size everywhere, including window-manager
+drags and gaps between windows.  Crucially, it also maps `cursor: progress` to
+`spoon-busy.cursor`, the animated 24-frame spinner that the busy-cursor feature
+uses.  Without the theme, the CSS fallback is a static spoon and the animated
+spinner is not available.
+
+**Detection** (`spoon-theme.js`): checks that `~/.icons/spoon/cursors/spoon.cursor`
+exists and that the active cursor theme is `spoon` (via `gsettings` for
+Cinnamon and GNOME schemas, or the `~/.icons/default/index.theme` Inherits
+field).  Set `KIOSK_CSS_CURSOR=1` in the environment to force the CSS spoon
+even when the system theme is active (useful for comparing the two side-by-side).
+
+**Installing the theme** (`linux/install-spoon-cursor.sh`): run this once on
+the Linux machine after `git pull`.  It uses `node` and `rsvg-convert` to
+render the spoon SVG at the right pixel size, `xcursorgen` to build the cursor
+binaries (static and animated), and `gsettings` to make it the active theme.
+Log out and back in after running it so every app picks up the new theme.  The
+kiosk log should then say `[kiosk-cursor] using system spoon theme` on the
+next launch.  To revert: `bash linux/install-spoon-cursor.sh --uninstall`.
+
+**`linux/cursor-theme-switch.sh`**: this file provides shell functions for
+saving and restoring the cursor theme around a process launch.  It was written
+for a per-launch theme-switch approach that was abandoned after Chromium
+(Electron 31, X11) was found to segfault when the cursor theme changes under a
+running instance.  The file is not sourced or called by any other script and
+can be treated as unused.

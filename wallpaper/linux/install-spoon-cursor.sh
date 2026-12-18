@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
-# Builds and installs the spoon SVG as the system X11 cursor theme "spoon".
-# Run ON LINUX (X11) after git pull.
+# Builds and installs the spoon SVG as the system X11 cursor theme "spoon",
+# then makes it this user's cursor theme permanently (run it as the kiosk
+# user).  Every cursor name maps to the spoon, so links, text, drags and
+# window-manager moves all show it — and the kiosk app (spoon-theme.js) then
+# stops using its CSS cursor, so the spoon is one size everywhere.
+# Run ON LINUX (X11) after git pull.  Log out and back in afterwards so every
+# app picks up the new theme.
 #
 # Usage:
 #   bash wallpaper/linux/install-spoon-cursor.sh
-#   bash wallpaper/linux/install-spoon-cursor.sh --uninstall
+#   bash wallpaper/linux/install-spoon-cursor.sh --uninstall   # restores the previous theme
 #
 # The script is safe to re-run. Sizes and hotspot are computed to match the
 # in-app CSS cursor exactly (same math as kiosk-browsers.js).
@@ -21,6 +26,19 @@ ICONS_DIR="$HOME/.icons"
 THEME_DIR="$ICONS_DIR/$THEME_NAME"
 CURSORS_DIR="$THEME_DIR/cursors"
 DEFAULT_DIR="$ICONS_DIR/default"
+# The theme that was active before the first install; restored by --uninstall.
+PREV_FILE="$ICONS_DIR/.spoon-previous-theme"
+SCHEMAS=(org.cinnamon.desktop.interface org.gnome.desktop.interface)
+
+# ---- Refuse to run while the app is running -----------------------------------
+# Chromium (Electron 31, X11) segfaults when the cursor theme changes under a
+# running instance — that is why commit 82ab880 removed per-launch switching.
+# This script changes the theme once, so stop the app first (Ctrl+Alt+Q).
+if pgrep -f "electron.*(kiosk-main\.js|main\.js)" >/dev/null 2>&1; then
+  echo "ERROR: the wallpaper/kiosk app is running. Changing the cursor theme now" >&2
+  echo "would crash it. Quit it with Ctrl+Alt+Q, then run this script again." >&2
+  exit 1
+fi
 
 # ---- Detect desktop environment -----------------------------------------------
 detect_de() {
@@ -36,9 +54,18 @@ detect_de() {
 # ---- Detect currently active cursor theme -----------------------------------
 detect_current_theme() {
   local t=""
-  # 1. gsettings (GNOME / Cinnamon)
-  if command -v gsettings &>/dev/null; then
+  # 0. Saved by an earlier run of this script (the theme before spoon).
+  if [ -f "$PREV_FILE" ]; then
+    t=$(cat "$PREV_FILE" 2>/dev/null || true)
+  fi
+  # 1. gsettings (Cinnamon, then GNOME)
+  if [ -z "$t" ] && command -v gsettings &>/dev/null; then
+    t=$(gsettings get org.cinnamon.desktop.interface cursor-theme 2>/dev/null | tr -d "'" | tr -d '"' || true)
+    [ "$t" = "spoon" ] && t=""
+  fi
+  if [ -z "$t" ] && command -v gsettings &>/dev/null; then
     t=$(gsettings get org.gnome.desktop.interface cursor-theme 2>/dev/null | tr -d "'" | tr -d '"' || true)
+    [ "$t" = "spoon" ] && t=""
   fi
   # 2. ~/.icons/default/index.theme
   if [ -z "$t" ] && [ -f "$DEFAULT_DIR/index.theme" ]; then
@@ -59,9 +86,18 @@ if [ "${1:-}" = "--uninstall" ]; then
     echo "Nothing to uninstall ($THEME_DIR does not exist)."
     exit 0
   fi
-  rm -rf "$THEME_DIR"
-  echo "Removed $THEME_DIR"
-  echo "The desktop cursor theme is managed by the kiosk launcher — run it once to restore."
+  PREV="$(detect_current_theme)"
+  if command -v gsettings &>/dev/null; then
+    for schema in "${SCHEMAS[@]}"; do
+      gsettings set "$schema" cursor-theme "$PREV" 2>/dev/null || true
+    done
+  fi
+  if [ -f "$DEFAULT_DIR/index.theme" ] && grep -q '^Inherits=spoon' "$DEFAULT_DIR/index.theme"; then
+    sed -i "s/^Inherits=spoon\$/Inherits=$PREV/" "$DEFAULT_DIR/index.theme"
+  fi
+  rm -rf "$THEME_DIR" "$PREV_FILE"
+  echo "Removed $THEME_DIR and restored cursor theme: $PREV"
+  echo "Log out and back in for every app to pick it up."
   exit 0
 fi
 
@@ -194,7 +230,33 @@ const svg = [
   `</svg>`,
 ].join('');
 
-process.stdout.write(JSON.stringify({ artW, artH, outerW, outerH, hotX, hotY, svg }));
+// Busy cursor: square art canvas so the spoon can rotate without clipping.
+// The diagonal of artW×artH is the minimum side length needed; add 4 px breathing room.
+const artDiag     = Math.sqrt(artW * artW + artH * artH);
+const busySize    = Math.ceil(artDiag) + 4;
+const busyOuterW  = busySize + PAD_L + PAD_R;
+const busyOuterH  = busySize + PAD_T + PAD_B;
+// Hotspot at the visual center of the spinner (center of the outer frame).
+const busyHotX    = Math.round(busyOuterW / 2);
+const busyHotY    = Math.round(busyOuterH / 2);
+const busyOuterW2 = busyOuterW * 2;
+const busyOuterH2 = busyOuterH * 2;
+const busyHotX2   = busyHotX * 2;
+const busyHotY2   = busyHotY * 2;
+// Filter region percentages relative to the busy inner SVG (busySize × busySize).
+const busyFRegX = (-Math.ceil(PAD_L / busySize * 100)) + '%';
+const busyFRegY = (-Math.ceil(PAD_T / busySize * 100)) + '%';
+const busyFRegW = (Math.ceil(busyOuterW / busySize * 100) + 1) + '%';
+const busyFRegH = (Math.ceil(busyOuterH / busySize * 100) + 1) + '%';
+
+process.stdout.write(JSON.stringify({
+  artW, artH, outerW, outerH, hotX, hotY, svg,
+  body, spoonVbW, spoonVbH,
+  busySize, busyPadL: PAD_L, busyPadT: PAD_T,
+  busyOuterW, busyOuterH, busyHotX, busyHotY,
+  busyOuterW2, busyOuterH2, busyHotX2, busyHotY2,
+  busyFRegX, busyFRegY, busyFRegW, busyFRegH,
+}));
 NODEJS_EOF
 
 JSON=$(node "$NODE_SCRIPT" "$FK_SVG" "$SPOON_SVG")
@@ -237,6 +299,77 @@ CURSOR_BIN="$TMP_DIR/spoon.cursor"
 xcursorgen "$CFG" "$CURSOR_BIN"
 echo "  xcursorgen: built $CURSOR_BIN"
 
+# ---- Build animated busy cursor (spoon-busy.cursor) ---------------------------
+# 24 frames × 15° clockwise × 42 ms/frame ≈ 1 revolution per second.
+# The spoon art is rotated first; the drop shadow is then applied to each
+# rotated frame so the shadow always falls straight down and does not spin.
+echo "Building animated busy cursor (24 frames @ 42 ms each)..."
+
+BUSY_SIZE=$(get_field busySize)
+BUSY_OUTER_W=$(get_field busyOuterW)
+BUSY_OUTER_H=$(get_field busyOuterH)
+BUSY_HOT_X=$(get_field busyHotX)
+BUSY_HOT_Y=$(get_field busyHotY)
+BUSY_OUTER_W2=$(get_field busyOuterW2)
+BUSY_OUTER_H2=$(get_field busyOuterH2)
+BUSY_HOT_X2=$(get_field busyHotX2)
+BUSY_HOT_Y2=$(get_field busyHotY2)
+echo "  busySize=${BUSY_SIZE}  busyOuter=${BUSY_OUTER_W}x${BUSY_OUTER_H}  busyHot=(${BUSY_HOT_X},${BUSY_HOT_Y})"
+
+# Node script: writes busy_frame_NN.svg for each of the 24 rotation steps.
+# Each SVG: spoon art centered and rotated inside a busySize×busySize inner
+# SVG, the drop-shadow filter applied to that inner SVG (so shadow stays down).
+BUSY_GEN_SCRIPT="$TMP_DIR/busy-gen.js"
+cat > "$BUSY_GEN_SCRIPT" << 'BUSYGEN_EOF'
+const fs   = require('fs');
+const json = JSON.parse(process.argv[2]);
+const dir  = process.argv[3];
+for (let i = 0; i < 24; i++) {
+  const angle = i * 15;          // degrees clockwise
+  const half  = json.busySize / 2;
+  const svg = [
+    `<svg width="${json.busyOuterW}" height="${json.busyOuterH}" xmlns="http://www.w3.org/2000/svg">`,
+    `<defs><filter id="s" x="${json.busyFRegX}" y="${json.busyFRegY}" width="${json.busyFRegW}" height="${json.busyFRegH}" color-interpolation-filters="sRGB">`,
+    `<feDropShadow dx="0" dy="4" stdDeviation="9" flood-color="#000" flood-opacity="0.42"/>`,
+    `</filter></defs>`,
+    `<svg x="${json.busyPadL}" y="${json.busyPadT}" width="${json.busySize}" height="${json.busySize}" viewBox="0 0 ${json.busySize} ${json.busySize}" filter="url(#s)">`,
+    `<g transform="translate(${half},${half}) rotate(${angle}) translate(${-json.artW / 2},${-json.artH / 2})">`,
+    `<svg width="${json.artW}" height="${json.artH}" viewBox="0 0 ${json.spoonVbW} ${json.spoonVbH}">${json.body}</svg>`,
+    `</g>`,
+    `</svg>`,
+    `</svg>`,
+  ].join('');
+  fs.writeFileSync(`${dir}/busy_frame_${String(i).padStart(2, '0')}.svg`, svg);
+}
+BUSYGEN_EOF
+
+node "$BUSY_GEN_SCRIPT" "$JSON" "$TMP_DIR"
+echo "  generated 24 frame SVGs"
+
+BUSY_CFG="$TMP_DIR/spoon-busy.cfg"
+> "$BUSY_CFG"
+# Render all frames at both sizes; list 1x frames first, then 2x, so each
+# size group is contiguous in the .cfg file (xcursorgen groups by size).
+echo "  rendering frames..."
+for i in $(seq 0 23); do
+  FRAME_NUM=$(printf '%02d' "$i")
+  FRAME_SVG="$TMP_DIR/busy_frame_${FRAME_NUM}.svg"
+  FRAME_PNG_1X="$TMP_DIR/busy_frame_${FRAME_NUM}_1x.png"
+  FRAME_PNG_2X="$TMP_DIR/busy_frame_${FRAME_NUM}_2x.png"
+  rsvg-convert -w "$BUSY_OUTER_W"  -h "$BUSY_OUTER_H"  "$FRAME_SVG" -o "$FRAME_PNG_1X"
+  rsvg-convert -w "$BUSY_OUTER_W2" -h "$BUSY_OUTER_H2" "$FRAME_SVG" -o "$FRAME_PNG_2X"
+  printf '%d %d %d %s %d\n' "$BUSY_OUTER_W"  "$BUSY_HOT_X"  "$BUSY_HOT_Y"  "$FRAME_PNG_1X" 42 >> "$BUSY_CFG"
+done
+for i in $(seq 0 23); do
+  FRAME_NUM=$(printf '%02d' "$i")
+  FRAME_PNG_2X="$TMP_DIR/busy_frame_${FRAME_NUM}_2x.png"
+  printf '%d %d %d %s %d\n' "$BUSY_OUTER_W2" "$BUSY_HOT_X2" "$BUSY_HOT_Y2" "$FRAME_PNG_2X" 42 >> "$BUSY_CFG"
+done
+
+BUSY_CURSOR_BIN="$TMP_DIR/spoon-busy.cursor"
+xcursorgen "$BUSY_CFG" "$BUSY_CURSOR_BIN"
+echo "  xcursorgen: built $BUSY_CURSOR_BIN"
+
 # ---- Detect current theme for Inherits= fallback in the spoon index.theme ----
 INHERIT_THEME="$(detect_current_theme)"
 echo "Cursor fallback (Inherits) theme: $INHERIT_THEME"
@@ -245,23 +378,46 @@ echo "Cursor fallback (Inherits) theme: $INHERIT_THEME"
 echo "Installing theme to $CURSORS_DIR..."
 mkdir -p "$CURSORS_DIR"
 
-# Place the single cursor binary
-cp "$CURSOR_BIN" "$CURSORS_DIR/spoon.cursor"
+# Place both cursor binaries
+cp "$CURSOR_BIN"      "$CURSORS_DIR/spoon.cursor"
+cp "$BUSY_CURSOR_BIN" "$CURSORS_DIR/spoon-busy.cursor"
 
-# ---- Named cursor symlinks (these names map to the spoon) --------------------
-# Excluded (inherited from parent theme): xterm, ibeam, text, grab, grabbing,
-# fleur, col-resize, row-resize, ew-resize, ns-resize, nwse-resize, nesw-resize,
-# all-scroll, zoom-in, zoom-out, copy, and other resize/grip cursors.
+# ---- Named cursor symlinks ----------------------------------------------------
+# Static spoon for every interaction except the busy/loading cursors.
 SPOON_NAMES=(
-  left_ptr default arrow top_left_arrow
-  circle not-allowed no-drop crossed_circle
-  dnd-none dnd-move dnd-copy dnd-link dnd-ask dnd-no-drop
-  X_cursor
-  wait watch progress left_ptr_watch half-busy
+  # arrows / default
+  left_ptr default arrow top_left_arrow right_ptr center_ptr context-menu
+  # links
+  pointer hand hand1 hand2 pointing_hand
+  # text
+  xterm ibeam text vertical-text
+  # drag / move
+  grab grabbing openhand closedhand fleur move all-scroll size_all dnd-move
+  dnd-none dnd-copy dnd-link dnd-ask dnd-no-drop copy alias
+  # resize
+  col-resize row-resize ew-resize ns-resize nwse-resize nesw-resize
+  e-resize w-resize n-resize s-resize ne-resize nw-resize se-resize sw-resize
+  size_hor size_ver size_bdiag size_fdiag split_h split_v
+  sb_h_double_arrow sb_v_double_arrow h_double_arrow v_double_arrow
+  left_side right_side top_side bottom_side
+  top_left_corner top_right_corner bottom_left_corner bottom_right_corner
+  # misc
+  circle not-allowed no-drop crossed_circle forbidden X_cursor
+  help question_arrow whats_this crosshair cross tcross cell plus
+  zoom-in zoom-out pencil
 )
 
 for name in "${SPOON_NAMES[@]}"; do
   ln -sf spoon.cursor "$CURSORS_DIR/$name"
+done
+
+# Animated busy spoon for all wait/loading cursor names.
+BUSY_NAMES=(
+  wait watch progress left_ptr_watch half-busy
+)
+
+for name in "${BUSY_NAMES[@]}"; do
+  ln -sf spoon-busy.cursor "$CURSORS_DIR/$name"
 done
 
 # ---- Hash-named aliases -------------------------------------------------------
@@ -277,14 +433,6 @@ declare -A HASH_MAP=(
   ["a2a266d0498c3104214a47bd64ab0fc8"]="top_left_arrow"
   # X_cursor
   ["00000000000000020006000e7e9ffc3f"]="X_cursor"
-  # wait
-  ["0426c94ea35c87780ff01dc239897213"]="wait"
-  # watch
-  ["3ecb610c1bf2410f44200f48c40d3599"]="watch"
-  ["9116a3ea924ed2162ecab71ba103b17f"]="watch"
-  # left_ptr_watch / progress
-  ["08e8e1c95fe2fc01f976f1e063a24ccd"]="left_ptr_watch"
-  ["3c6c4f67d6e35484e9e2bad6eb09f7ca"]="left_ptr_watch"
   # circle / not-allowed
   ["0ea85b24192d2383acde9b34bd8d740f"]="circle"
   ["fcf21c00b30f7e3f83fe0dfd12e71cff"]="crossed_circle"
@@ -294,12 +442,39 @@ declare -A HASH_MAP=(
   # dnd-none
   ["e29285e634086352946a0e7090d73106"]="dnd-none"
   ["4498f0e0c1937ffe01fd06f973665830"]="dnd-none"
+  # hand2 / pointer
+  ["9d800788f1b08800ae810202380a0822"]="hand2"
+  # copy / alias
+  ["1081e37283d90000800003c07f3ef6bf"]="copy"
+  ["640fb0e74195791501fd1ed57b41487f"]="alias"
+  # resize
+  ["fcf1c3c7cd4491d801f1e1c78f100000"]="sb_h_double_arrow"
+  ["00008160000006810000408080010102"]="sb_v_double_arrow"
+  ["c7088f0f3e6c8088236ef8e1e3e70000"]="nwse-resize"
+  ["14fef782d02440884392942c11205230"]="col-resize"
+  ["2870a09082c103050810ffdffffe0204"]="row-resize"
 )
 
 for hash in "${!HASH_MAP[@]}"; do
   ln -sf spoon.cursor "$CURSORS_DIR/$hash"
 done
-echo "  created ${#SPOON_NAMES[@]} named cursors + ${#HASH_MAP[@]} hash aliases"
+
+# Busy-cursor hash aliases → spoon-busy.cursor.
+declare -A BUSY_HASH_MAP=(
+  # wait
+  ["0426c94ea35c87780ff01dc239897213"]="wait"
+  # watch
+  ["3ecb610c1bf2410f44200f48c40d3599"]="watch"
+  ["9116a3ea924ed2162ecab71ba103b17f"]="watch"
+  # left_ptr_watch / progress
+  ["08e8e1c95fe2fc01f976f1e063a24ccd"]="left_ptr_watch"
+  ["3c6c4f67d6e35484e9e2bad6eb09f7ca"]="left_ptr_watch"
+)
+
+for hash in "${!BUSY_HASH_MAP[@]}"; do
+  ln -sf spoon-busy.cursor "$CURSORS_DIR/$hash"
+done
+echo "  created ${#SPOON_NAMES[@]} static + ${#BUSY_NAMES[@]} busy named cursors + ${#HASH_MAP[@]} + ${#BUSY_HASH_MAP[@]} hash aliases"
 
 # ---- index.theme --------------------------------------------------------------
 # Inherits= points at the old theme so xterm, resize, and grab cursors fall
@@ -312,9 +487,33 @@ Inherits=$INHERIT_THEME
 EOF
 echo "  wrote index.theme (Inherits=$INHERIT_THEME)"
 
+# ---- Make spoon this user's cursor theme (permanent) ---------------------------
+# Remember the theme we're replacing so --uninstall can put it back.
+[ -f "$PREV_FILE" ] || echo "$INHERIT_THEME" > "$PREV_FILE"
+
+if command -v gsettings &>/dev/null; then
+  for schema in "${SCHEMAS[@]}"; do
+    gsettings set "$schema" cursor-theme "$THEME_NAME" 2>/dev/null || true
+  done
+  echo "  gsettings cursor-theme → $THEME_NAME (Cinnamon + GNOME schemas)"
+fi
+
+# ~/.icons/default is what the X root window and plain X apps read; with this,
+# the desktop, gaps between kiosk windows and window-manager drags show the
+# spoon too.
+mkdir -p "$DEFAULT_DIR"
+cat > "$DEFAULT_DIR/index.theme" << EOF
+[Icon Theme]
+Inherits=$THEME_NAME
+EOF
+echo "  wrote $DEFAULT_DIR/index.theme (Inherits=$THEME_NAME)"
+
 echo ""
-echo "Cursor theme 'spoon' installed to ~/.icons/spoon/"
-echo "The launcher scripts (native-launch.sh / xwinwrap-launch.sh) switch the"
-echo "desktop cursor theme to spoon on start and restore it on exit."
+echo "Cursor theme 'spoon' installed to ~/.icons/spoon/ and set as this user's cursor."
+echo "Log out and back in so every app (and the desktop) picks it up, then relaunch"
+echo "the kiosk: its log should say '[kiosk-cursor] using system spoon theme'."
+echo ""
+echo "Check the size: Xcursor uses the image nearest to Cinnamon's cursor size"
+echo "(Settings > Mouse > Pointer size); this theme has ${OUTER_W} and ${OUTER_W2} px images."
 echo ""
 echo "To uninstall: bash $0 --uninstall"

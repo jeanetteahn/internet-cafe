@@ -2,6 +2,7 @@ const { app, BrowserWindow, screen, globalShortcut, powerMonitor, powerSaveBlock
 const path = require('path');
 const { registerSelf, killOthers, requestQuit } = require('./process-pair');
 const { makeLogger } = require('./kiosk-log');
+const { useSystemSpoonCursor } = require('./spoon-theme');
 
 const { log: wallpaperLog, logFile: WALLPAPER_LOG_FILE } = makeLogger('wallpaper');
 
@@ -69,6 +70,14 @@ const cleanupPidFile = registerSelf(PROCESS_NAME);
 // Keep powerSaveBlocker id so we can stop it on quit.
 let _psbId = null;
 
+// ---- Query parameters for loadFile (env-var overrides) ---------------------
+function buildLoadFileQuery() {
+  const q = {};
+  if (process.env.WALLPAPER_FORCE_WEATHER) q.WALLPAPER_FORCE_WEATHER = process.env.WALLPAPER_FORCE_WEATHER;
+  if (process.env.WALLPAPER_LOCATION)      q.WALLPAPER_LOCATION      = process.env.WALLPAPER_LOCATION;
+  return q;
+}
+
 let wallpaperWindows = [];
 
 function createWallpaperWindows() {
@@ -101,7 +110,24 @@ function createWallpaperWindows() {
       },
     });
 
-    win.loadFile('index.html');
+    const query = buildLoadFileQuery();
+    win.loadFile('index.html', Object.keys(query).length ? { query } : undefined);
+
+    // index.html carries the CSS spoon for Windows/macOS dev.  On Linux with
+    // the "spoon" X11 theme active, override it with the native `default`
+    // cursor (drawn by the theme) so the spoon is one size everywhere.
+    if (useSystemSpoonCursor()) {
+      win.webContents.on('dom-ready', () => {
+        win.webContents.insertCSS('*{cursor:default!important}', { cssOrigin: 'user' }).catch(() => {});
+      });
+    }
+
+    // Forward [weather-bg] renderer console lines to wallpaper.log.
+    win.webContents.on('console-message', (_e, _level, message) => {
+      if (message.startsWith('[weather-bg]')) {
+        wallpaperLog(message);
+      }
+    });
 
     win.webContents.on('render-process-gone', (_e, details) => {
       const msg = `render-process-gone reason=${details.reason} exitCode=${details.exitCode}`;
@@ -109,7 +135,10 @@ function createWallpaperWindows() {
       wallpaperLog(msg);
       // Reload the wallpaper page into the surviving renderer (if any).
       if (!win.isDestroyed()) {
-        try { win.loadFile('index.html'); } catch (_) {}
+        try {
+          const q = buildLoadFileQuery();
+          win.loadFile('index.html', Object.keys(q).length ? { query: q } : undefined);
+        } catch (_) {}
       }
     });
 

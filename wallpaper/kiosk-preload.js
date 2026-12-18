@@ -34,13 +34,39 @@ ipcRenderer.invoke('get-cursor-css').then(function(css) {
   }, { once: true });
 }).catch(function() {});
 
+// ---- Cookie consent auto-acceptance -----------------------------------------
+// Runs in EVERY frame (nodeIntegrationInSubFrames is true), so consent popups
+// inside iframes (Sourcepoint, TrustArc, Google/YouTube) are handled too.
+// kiosk-cookie-consent.js decides for itself which iframes look like consent
+// dialogs and ignores the rest (ads, videos).  It runs in the page's main world
+// so it can call consent-platform APIs and is never blocked by page CSP, and it
+// guards against running twice in the same document.
+(function () {
+  var script = '';
+  try { script = ipcRenderer.sendSync('get-cookie-consent-script-sync'); } catch (_) {}
+  if (!script) return;
+  try { webFrame.executeJavaScript(script).catch(function () {}); } catch (_) {}
+  // Forward banner-accepted reports from the main world to the main process.
+  window.addEventListener('message', function (ev) {
+    var d = ev.data;
+    if (ev.source !== window || !d || d.__kioskConsent !== true) return;
+    try {
+      ipcRenderer.send('cookie-consent-accepted', {
+        how: String(d.how || ''), detail: String(d.detail || ''),
+        host: String(d.host || ''), top: !!d.top,
+      });
+    } catch (_) {}
+  });
+})();
+
 // ---- Custom overlay scrollbar -----------------------------------------------
 // Shadow host must be a div — attachShadow throws NotSupportedError on <html>.
 // Main-doc bars always visible when content overflows; inner bars show on hover.
 function createOverlayScrollbar() {
   var host = document.createElement('div');
   host.id = '__kiosk_sb';
-  host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:visible;';
+  // z-index one below the hinge layer (2147483647) so brackets always draw over the scroll track.
+  host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483646;overflow:visible;';
 
   var shadow;
   try {
@@ -50,35 +76,27 @@ function createOverlayScrollbar() {
     return;
   }
 
-  var sty = document.createElement('style');
-  sty.textContent =
-    '.kv{position:fixed;right:0;top:0;width:12px;bottom:0;background:#fff;pointer-events:auto;}' +
-    '.kh{position:fixed;bottom:0;left:0;right:0;height:12px;background:#fff;pointer-events:auto;}' +
-    '.kc{position:fixed;right:0;bottom:0;width:12px;height:12px;background:#fff;pointer-events:none;}' +
-    '.iv{position:fixed;width:12px;background:#fff;pointer-events:auto;}' +
-    '.ih{position:fixed;height:12px;background:#fff;pointer-events:auto;}' +
-    '.kv .t,.iv .t{position:absolute;left:0;right:0;min-height:40px;' +
-      'background:#ea4b00;border:2px solid #fff;border-radius:6px;}' +
-    '.kh .t,.ih .t{position:absolute;top:0;bottom:0;min-width:40px;' +
-      'background:#ea4b00;border:2px solid #fff;border-radius:6px;}';
-  shadow.appendChild(sty);
-
-  function makeBar(cls) {
-    var bar = document.createElement('div'); bar.className = cls;
-    var thumb = document.createElement('div'); thumb.className = 't';
+  // Styles are applied directly via .style (not a <style> element) so they
+  // work on pages with a strict Content-Security-Policy (e.g. DDG live SERP).
+  function makeBar(barCss, isVertical) {
+    var bar   = document.createElement('div');
+    var thumb = document.createElement('div');
+    bar.style.cssText   = barCss;
+    thumb.style.cssText = isVertical
+      ? 'position:absolute;left:0;right:0;min-height:40px;background:#ea4b00;border:2px solid #fff;border-radius:6px;'
+      : 'position:absolute;top:0;bottom:0;min-width:40px;background:#ea4b00;border:2px solid #fff;border-radius:6px;';
     bar.appendChild(thumb);
     shadow.appendChild(bar);
     return { bar: bar, thumb: thumb };
   }
 
-  var KV = makeBar('kv');
-  var KH = makeBar('kh');
-  var corner = document.createElement('div'); corner.className = 'kc'; shadow.appendChild(corner);
-  var IV = makeBar('iv');
-  var IH = makeBar('ih');
-  IV.bar.style.display = 'none';
-  IH.bar.style.display = 'none';
-  corner.style.display = 'none';
+  var KV = makeBar('position:fixed;right:0;top:0;width:12px;bottom:0;background:#fff;pointer-events:auto;', true);
+  var KH = makeBar('position:fixed;bottom:0;left:0;right:0;height:12px;background:#fff;pointer-events:auto;', false);
+  var corner = document.createElement('div');
+  corner.style.cssText = 'position:fixed;right:0;bottom:0;width:12px;height:12px;background:#fff;pointer-events:none;display:none;';
+  shadow.appendChild(corner);
+  var IV = makeBar('position:fixed;width:12px;background:#fff;pointer-events:auto;display:none;', true);
+  var IH = makeBar('position:fixed;height:12px;background:#fff;pointer-events:auto;display:none;', false);
 
   function ensureHost() {
     if (!host.isConnected) document.documentElement.appendChild(host);
@@ -87,11 +105,78 @@ function createOverlayScrollbar() {
   new MutationObserver(ensureHost).observe(document.documentElement, { childList: true });
 
   // ---- Main doc scrollbars ----
+  // Cache for getMainScroller — { el, kind } or null (needs refresh).
+  var mainScrollerCache = null;
+  function invalidateScrollerCache() { mainScrollerCache = null; }
+
+  // Returns the element whose scroll position drives the main bar.
+  // Priority: (1) viewport/window scroll, (2) <body> scroll, (3) largest
+  // viewport-covering element with overflow:auto/scroll.  Result is cached
+  // and only re-scanned after a resize, ResizeObserver callback, or when
+  // the cached element is disconnected.
+  function getMainScroller() {
+    if (mainScrollerCache && mainScrollerCache.el.isConnected) return mainScrollerCache.el;
+    mainScrollerCache = null;
+
+    var se = document.scrollingElement || document.documentElement;
+
+    // 1. Viewport scrolls normally.
+    if (se.scrollHeight > window.innerHeight + 1) {
+      mainScrollerCache = { el: se, kind: 'window' };
+      return se;
+    }
+
+    // 2. <body> scrolls (html is overflow:hidden, body has overflow:auto/scroll).
+    var body = document.body;
+    if (body) {
+      var bcs = window.getComputedStyle(body);
+      if (/auto|scroll/.test(bcs.overflowY + ' ' + bcs.overflow) &&
+          body.scrollHeight > body.clientHeight + 1) {
+        mainScrollerCache = { el: body, kind: 'body' };
+        return body;
+      }
+    }
+
+    // 3. Largest viewport-covering element (≥80% of both dimensions).
+    // Handles wide-layout pages (e.g. DDG at ≥1000 px) where a wrapper div
+    // scrolls instead of the window or body.
+    var minW = window.innerWidth  * 0.8;
+    var minH = window.innerHeight * 0.8;
+    var best = null, bestArea = 0;
+    var all = document.querySelectorAll('*');
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i];
+      if (el === host) continue;
+      var cs = window.getComputedStyle(el);
+      if (!/auto|scroll/.test(cs.overflowY + ' ' + cs.overflow)) continue;
+      if (el.scrollHeight <= el.clientHeight + 1) continue;
+      var r = el.getBoundingClientRect();
+      if (r.width < minW || r.height < minH) continue;
+      var area = r.width * r.height;
+      if (area > bestArea) { bestArea = area; best = el; }
+    }
+    if (best) {
+      mainScrollerCache = { el: best, kind: 'element' };
+      if (ro) ro.observe(best);  // watch for future size changes
+      return best;
+    }
+
+    // Nothing overflows — page is shorter than the viewport.
+    mainScrollerCache = { el: se, kind: 'none' };
+    return se;
+  }
+
   function updateMain() {
-    var sc = document.scrollingElement || document.documentElement;
+    var sc = getMainScroller();
     if (!sc) return;
+    var se = document.scrollingElement || document.documentElement;
+    var isEl = sc !== se;  // element scroller: use el.scrollTop/clientHeight
     var scrollH = sc.scrollHeight, scrollW = sc.scrollWidth;
-    var viewH = window.innerHeight, viewW = window.innerWidth;
+    var rect = isEl ? sc.getBoundingClientRect() : null;
+    var viewH = isEl ? sc.clientHeight : window.innerHeight;
+    var viewW = isEl ? sc.clientWidth  : window.innerWidth;
+    var scrollY = isEl ? sc.scrollTop  : window.scrollY;
+    var scrollX = isEl ? sc.scrollLeft : window.scrollX;
     var hasV = scrollH > viewH + 1;
     var hasH = scrollW > viewW + 1;
 
@@ -99,7 +184,11 @@ function createOverlayScrollbar() {
       var trackH = viewH - (hasH ? 12 : 0);
       var thumbH = Math.max(40, (viewH / scrollH) * trackH);
       var maxST = scrollH - viewH;
-      var thumbT = maxST > 0 ? (window.scrollY / maxST) * (trackH - thumbH) : 0;
+      var thumbT = maxST > 0 ? (scrollY / maxST) * (trackH - thumbH) : 0;
+      // Position bar at the element's right edge, or at the viewport right edge.
+      KV.bar.style.right  = isEl ? (window.innerWidth  - rect.right)  + 'px' : '0';
+      KV.bar.style.top    = isEl ? rect.top    + 'px' : '0';
+      KV.bar.style.bottom = isEl ? (window.innerHeight - rect.bottom) + 'px' : '0';
       KV.bar.style.display = 'block';
       KV.thumb.style.height = thumbH + 'px';
       KV.thumb.style.top = Math.round(thumbT) + 'px';
@@ -111,7 +200,10 @@ function createOverlayScrollbar() {
       var trackW = viewW - (hasV ? 12 : 0);
       var thumbW = Math.max(40, (viewW / scrollW) * trackW);
       var maxSL = scrollW - viewW;
-      var thumbL = maxSL > 0 ? (window.scrollX / maxSL) * (trackW - thumbW) : 0;
+      var thumbL = maxSL > 0 ? (scrollX / maxSL) * (trackW - thumbW) : 0;
+      KH.bar.style.bottom = isEl ? (window.innerHeight - rect.bottom) + 'px' : '0';
+      KH.bar.style.left   = isEl ? rect.left   + 'px' : '0';
+      KH.bar.style.right  = isEl ? (window.innerWidth  - rect.right)  + 'px' : '0';
       KH.bar.style.display = 'block';
       KH.thumb.style.width = thumbW + 'px';
       KH.thumb.style.left = Math.round(thumbL) + 'px';
@@ -119,6 +211,8 @@ function createOverlayScrollbar() {
       KH.bar.style.display = 'none';
     }
 
+    corner.style.right  = isEl ? (window.innerWidth  - rect.right)  + 'px' : '0';
+    corner.style.bottom = isEl ? (window.innerHeight - rect.bottom) + 'px' : '0';
     corner.style.display = (hasV && hasH) ? 'block' : 'none';
   }
 
@@ -127,16 +221,22 @@ function createOverlayScrollbar() {
   KV.thumb.addEventListener('pointerdown', function(e) {
     e.preventDefault(); e.stopPropagation();
     KV.thumb.setPointerCapture(e.pointerId);
-    kvActive = true; kvStartY = e.clientY; kvStartST = window.scrollY;
+    var sc0 = getMainScroller();
+    kvActive = true; kvStartY = e.clientY;
+    kvStartST = sc0 !== (document.scrollingElement || document.documentElement) ? sc0.scrollTop : window.scrollY;
   });
   KV.thumb.addEventListener('pointermove', function(e) {
     if (!kvActive) return;
-    var sc = document.scrollingElement || document.documentElement;
-    var hasH = sc.scrollWidth > window.innerWidth + 1;
-    var trackH = window.innerHeight - (hasH ? 12 : 0);
-    var thumbH = Math.max(40, (window.innerHeight / sc.scrollHeight) * trackH);
-    var ratio = (sc.scrollHeight - window.innerHeight) / Math.max(1, trackH - thumbH);
-    window.scrollTo(window.scrollX, kvStartST + (e.clientY - kvStartY) * ratio);
+    var sc = getMainScroller();
+    var isEl = sc !== (document.scrollingElement || document.documentElement);
+    var viewH = isEl ? sc.clientHeight : window.innerHeight;
+    var viewW = isEl ? sc.clientWidth  : window.innerWidth;
+    var hasH = sc.scrollWidth > viewW + 1;
+    var trackH = viewH - (hasH ? 12 : 0);
+    var thumbH = Math.max(40, (viewH / sc.scrollHeight) * trackH);
+    var ratio = (sc.scrollHeight - viewH) / Math.max(1, trackH - thumbH);
+    var newY = kvStartST + (e.clientY - kvStartY) * ratio;
+    if (isEl) sc.scrollTop = newY; else window.scrollTo(window.scrollX, newY);
     updateMain();
   });
   KV.thumb.addEventListener('pointerup',     function() { kvActive = false; });
@@ -144,10 +244,12 @@ function createOverlayScrollbar() {
   KV.thumb.addEventListener('click',         function(e) { e.stopPropagation(); });
   KV.bar.addEventListener('click', function(e) {
     if (e.composedPath()[0] === KV.thumb) return;
-    var sc = document.scrollingElement || document.documentElement;
+    var sc = getMainScroller();
+    var isEl = sc !== (document.scrollingElement || document.documentElement);
+    var viewH = isEl ? sc.clientHeight : window.innerHeight;
     var rect = KV.bar.getBoundingClientRect();
-    window.scrollTo(window.scrollX,
-      ((e.clientY - rect.top) / rect.height) * (sc.scrollHeight - window.innerHeight));
+    var newY = ((e.clientY - rect.top) / rect.height) * (sc.scrollHeight - viewH);
+    if (isEl) sc.scrollTop = newY; else window.scrollTo(window.scrollX, newY);
     updateMain();
   });
 
@@ -156,16 +258,22 @@ function createOverlayScrollbar() {
   KH.thumb.addEventListener('pointerdown', function(e) {
     e.preventDefault(); e.stopPropagation();
     KH.thumb.setPointerCapture(e.pointerId);
-    khActive = true; khStartX = e.clientX; khStartSL = window.scrollX;
+    var sc0 = getMainScroller();
+    khActive = true; khStartX = e.clientX;
+    khStartSL = sc0 !== (document.scrollingElement || document.documentElement) ? sc0.scrollLeft : window.scrollX;
   });
   KH.thumb.addEventListener('pointermove', function(e) {
     if (!khActive) return;
-    var sc = document.scrollingElement || document.documentElement;
-    var hasV = sc.scrollHeight > window.innerHeight + 1;
-    var trackW = window.innerWidth - (hasV ? 12 : 0);
-    var thumbW = Math.max(40, (window.innerWidth / sc.scrollWidth) * trackW);
-    var ratio = (sc.scrollWidth - window.innerWidth) / Math.max(1, trackW - thumbW);
-    window.scrollTo(khStartSL + (e.clientX - khStartX) * ratio, window.scrollY);
+    var sc = getMainScroller();
+    var isEl = sc !== (document.scrollingElement || document.documentElement);
+    var viewH = isEl ? sc.clientHeight : window.innerHeight;
+    var viewW = isEl ? sc.clientWidth  : window.innerWidth;
+    var hasV = sc.scrollHeight > viewH + 1;
+    var trackW = viewW - (hasV ? 12 : 0);
+    var thumbW = Math.max(40, (viewW / sc.scrollWidth) * trackW);
+    var ratio = (sc.scrollWidth - viewW) / Math.max(1, trackW - thumbW);
+    var newX = khStartSL + (e.clientX - khStartX) * ratio;
+    if (isEl) sc.scrollLeft = newX; else window.scrollTo(newX, window.scrollY);
     updateMain();
   });
   KH.thumb.addEventListener('pointerup',     function() { khActive = false; });
@@ -173,11 +281,12 @@ function createOverlayScrollbar() {
   KH.thumb.addEventListener('click',         function(e) { e.stopPropagation(); });
   KH.bar.addEventListener('click', function(e) {
     if (e.composedPath()[0] === KH.thumb) return;
-    var sc = document.scrollingElement || document.documentElement;
+    var sc = getMainScroller();
+    var isEl = sc !== (document.scrollingElement || document.documentElement);
+    var viewW = isEl ? sc.clientWidth : window.innerWidth;
     var rect = KH.bar.getBoundingClientRect();
-    window.scrollTo(
-      ((e.clientX - rect.left) / rect.width) * (sc.scrollWidth - window.innerWidth),
-      window.scrollY);
+    var newX = ((e.clientX - rect.left) / rect.width) * (sc.scrollWidth - viewW);
+    if (isEl) sc.scrollLeft = newX; else window.scrollTo(newX, window.scrollY);
     updateMain();
   });
 
@@ -185,7 +294,9 @@ function createOverlayScrollbar() {
   var innerEl = null, innerHideTimer = null;
 
   function findScrollable(el) {
+    var mainSc = getMainScroller();
     while (el && el.nodeType === 1 && el !== document.documentElement) {
+      if (el === mainSc) return null;
       var cs = window.getComputedStyle(el);
       if (/auto|scroll/.test(cs.overflow + ' ' + cs.overflowY + ' ' + cs.overflowX)) {
         if (el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1) return el;
@@ -327,22 +438,159 @@ function createOverlayScrollbar() {
     if (el) { activateInnerEl(el); showInner(el); }
   }, { passive: true, capture: true });
 
-  window.addEventListener('scroll', function() { updateMain(); },                              { passive: true });
-  window.addEventListener('resize', function() { updateMain(); if (innerEl) updateInner(); }, { passive: true });
-  window.addEventListener('load',   updateMain,                                                { passive: true });
+  // Capture on document catches both viewport scroll (window.scrollY) and
+  // body-only scroll (body.scrollTop), since scroll doesn't bubble but does
+  // reach document in capture phase.  Coalesce to one update per frame.
+  var mainRaf = 0;
+  document.addEventListener('scroll', function() {
+    if (mainRaf) return;
+    mainRaf = requestAnimationFrame(function() { mainRaf = 0; updateMain(); });
+  }, { capture: true, passive: true });
+  window.addEventListener('resize', function() {
+    invalidateScrollerCache();
+    updateMain(); if (innerEl) updateInner();
+  }, { passive: true });
+  window.addEventListener('load', updateMain, { passive: true });
+
+  // Re-check when content grows after load (lazy images, JS-rendered sections).
+  // Also invalidates the scroller cache so getMainScroller() re-scans if needed.
+  var resizeRaf = 0;
+  var ro = new ResizeObserver(function() {
+    if (resizeRaf) return;
+    resizeRaf = requestAnimationFrame(function() {
+      resizeRaf = 0;
+      invalidateScrollerCache();
+      updateMain();
+    });
+  });
+  ro.observe(document.documentElement);
+  if (document.body) ro.observe(document.body);
 
   updateMain();
 }
 
 window.addEventListener('DOMContentLoaded', createOverlayScrollbar, { once: true });
 
+// ---- Hinge overlap layer ----------------------------------------------------
+// The orange hinges are drawn by kiosk-handle.html, which sits UNDER this
+// BrowserView, so any part reaching past the border is hidden by the page.
+// This layer redraws the same hinges (same placements, shifted into page
+// coordinates) on top of the page; the page viewport clips everything
+// outside it, so the two layers join seamlessly.  pointer-events:none keeps
+// the page fully clickable underneath.
+function createHingeLayer() {
+  if (window.top !== window) return; // main frame only
+
+  var host = document.createElement('div');
+  host.id = '__kiosk_hinges';
+  // z-index at the absolute max so brackets always draw over the scroll bar host (2147483646).
+  host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;';
+  var shadow;
+  try { shadow = host.attachShadow({ mode: 'closed' }); } catch (e) { return; }
+
+  var SVG_NS = 'http://www.w3.org/2000/svg';
+  var pieces = [];
+
+  // The handle page's 1 px orange border sits exactly on the page's left,
+  // right and bottom edges, so the page hides it there — redraw those lines.
+  var edges = ['left:0;top:0;bottom:0;width:1px', 'right:0;top:0;bottom:0;width:1px',
+               'left:0;right:0;bottom:0;height:1px'].map(function (pos) {
+    var line = document.createElement('div');
+    line.style.cssText = 'position:absolute;display:none;' + pos;
+    shadow.appendChild(line);
+    return line;
+  });
+
+  function render(cfg) {
+    if (!cfg) return;
+    edges.forEach(function (line) {
+      line.style.display = 'block';
+      line.style.background = cfg.borderColor;
+    });
+    var list = cfg.hinges || [];
+    if (pieces.length !== list.length) {
+      pieces.forEach(function (p) { p.remove(); });
+      pieces = list.map(function (h) {
+        var el  = document.createElement('div');
+        var svg = document.createElementNS(SVG_NS, 'svg');
+        svg.setAttribute('viewBox', h.viewBox);
+        svg.style.cssText = 'display:block;width:100%;height:100%;overflow:visible;';
+        h.shapes.forEach(function (s) {
+          var shape = document.createElementNS(SVG_NS, s.tag);
+          Object.keys(s.attrs).forEach(function (k) { shape.setAttribute(k, s.attrs[k]); });
+          svg.appendChild(shape);
+        });
+        el.appendChild(svg);
+        shadow.appendChild(el);
+        return el;
+      });
+    }
+    list.forEach(function (h, i) {
+      pieces[i].style.cssText =
+        'position:absolute;margin:0;padding:0;' +
+        'left:'   + (h.left - cfg.offsetX) + 'px;' +
+        'top:'    + (h.top  - cfg.offsetY) + 'px;' +
+        'width:'  + h.w + 'px;height:' + h.h + 'px;' +
+        'transform:' + (h.transform || 'none') + ';';
+    });
+  }
+
+  function ensureHost() {
+    if (document.documentElement && !host.isConnected) document.documentElement.appendChild(host);
+  }
+
+  // Synchronous fetch — render into the shadow immediately so the layer is
+  // visible as soon as the host is appended, without an async round-trip.
+  var syncCfg = null;
+  try { syncCfg = ipcRenderer.sendSync('get-panel-hinges-sync'); } catch (_) {}
+  if (syncCfg) render(syncCfg);
+
+  // Track the per-documentElement observer so it can be reconnected if the
+  // documentElement is replaced (e.g. document.open()).
+  var elementObserver = new MutationObserver(ensureHost);
+  function attachElementObserver() {
+    if (document.documentElement) elementObserver.observe(document.documentElement, { childList: true });
+  }
+
+  // Watch document.childList: handles documentElement not yet existing and
+  // handles documentElement replacement.
+  new MutationObserver(function () {
+    ensureHost();
+    elementObserver.disconnect();
+    attachElementObserver();
+  }).observe(document, { childList: true });
+
+  if (document.documentElement) {
+    ensureHost();
+    attachElementObserver();
+  }
+
+  // Async fallback when the sync call returned null (no config stored yet).
+  if (!syncCfg) {
+    ipcRenderer.invoke('get-panel-hinges').then(render).catch(function () {});
+  }
+
+  // Live updates: resize tweaks and navigation backstop pushes from main process.
+  ipcRenderer.on('panel-hinges', function (_e, cfg) { render(cfg); });
+}
+createHingeLayer();
+
 // ---- Panel activity IPC ----
 // Notifies the main process that a customer is actively using this panel.
 // event.isTrusted filters out programmatic events (executeJavaScript auto-scroll
 // etc.) so they never accidentally trigger panel-active mode.
+// Wheel fires dozens of times per second while scrolling; it only needs to
+// reset the idle timer, so send at most one wheel IPC per WHEEL_IPC_MS.
+const WHEEL_IPC_MS = 250;
+let lastWheelSent = 0;
 ['mousedown', 'keydown', 'click', 'wheel'].forEach((evt) => {
   window.addEventListener(evt, (event) => {
     if (!event.isTrusted) return;
+    if (event.type === 'wheel') {
+      const now = Date.now();
+      if (now - lastWheelSent < WHEEL_IPC_MS) return;
+      lastWheelSent = now;
+    }
     ipcRenderer.send('panel-activity', event.type);
-  }, true);
+  }, { capture: true, passive: true });
 });
